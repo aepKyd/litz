@@ -39,8 +39,6 @@ use litz_mcu::MemoryRegion;
     feature = "esp32p4",
     feature = "esp32s31"
 ))]
-#[cfg(all(test, feature = "esp32c3", feature = "esp32s31"))]
-mod network_tests;
 pub mod router;
 
 // The debug surface, the display capture and the GDB stub are siblings of
@@ -49,6 +47,9 @@ pub mod router;
 pub mod debug;
 pub mod gdb;
 pub mod screenshot;
+
+#[cfg(all(test, feature = "esp32c3", feature = "esp32s31"))]
+mod network_tests;
 
 #[cfg(any(
     feature = "esp32",

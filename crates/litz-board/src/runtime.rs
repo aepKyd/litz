@@ -2969,6 +2969,9 @@ impl Board {
     }
 
     /// Carry a whole decoded LED frame along the wiring: through resistors, chains and forks.
+    ///
+    /// The frame stops at a supply or ground net, so a pull-up or pull-down on
+    /// one data line does not lead it to another.
     pub fn led_frame(&mut self, board: u16, gpio: u8, bits: &[bool]) {
         let mut todo = vec![(Endpoint::chip(board, gpio), 0usize)];
         let mut seen = std::collections::HashSet::new();
@@ -2976,7 +2979,7 @@ impl Board {
             let Some(net) = self.flat.endpoint_net.get(&from).copied() else {
                 continue;
             };
-            if used >= bits.len() || !seen.insert(net) {
+            if used >= bits.len() || !seen.insert(net) || self.is_supply_net(net) {
                 continue;
             }
             for end in &self.flat.nets[net as usize] {
@@ -2990,6 +2993,20 @@ impl Board {
         }
     }
 
+    /// Whether a net is a rail or has a part's power or ground pin on it.
+    fn is_supply_net(&self, net: u16) -> bool {
+        self.flat.nets[net as usize].iter().any(|end| match *end {
+            Endpoint::Rail(_) | Endpoint::BoardRail { .. } => true,
+            Endpoint::Part { part, pin } => matches!(
+                self.flat.parts[part as usize].pin_kinds[usize::from(pin)],
+                PinKind::Power | PinKind::Ground
+            ),
+            _ => false,
+        })
+    }
+
+    /// The colours a strip of LEDs latched, as `(r, g, b)` in chain order.
+    /// `None` for an unknown part or one that is not a strip.
     pub fn led_colors(&self, id: &str) -> Option<&[(u8, u8, u8)]> {
         let index = self.flat.parts.iter().position(|p| p.id == id)?;
         self.parts[index].led_colors()

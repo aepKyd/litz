@@ -249,3 +249,46 @@ fn a_whole_led_frame_crosses_a_resistor_and_fills_a_chain() {
     assert_eq!(board.led_colors("b"), Some(&[(7, 8, 9), (10, 11, 12)][..]));
     assert_eq!(board.led_colors("r"), None);
 }
+
+/// Two strips on their own GPIOs, each with a pull-down on DIN to the same
+/// `ground` pin. Draws on GPIO5's strip, then on GPIO4's, and expects each to
+/// keep its own colour.
+fn frames_stay_on_their_own_strip(extra: &[&str], ground: &str) {
+    let devkit = part("esp", "board-esp32-devkit-c-v4", "{}");
+    let a = part("a", "litz-neopixel", "{}");
+    let b = part("b", "litz-neopixel", "{}");
+    let ra = part("ra", "litz-resistor", "{}");
+    let rb = part("rb", "litz-resistor", "{}");
+    let mut parts = vec![devkit.as_str(), &a, &b, &ra, &rb];
+    parts.extend_from_slice(extra);
+    let mut board = board(
+        &parts,
+        &[
+            &wire("esp:GPIO4", "a:DIN"),
+            &wire("esp:GPIO5", "b:DIN"),
+            &wire("a:DIN", "ra:1"),
+            &wire("ra:2", ground),
+            &wire("b:DIN", "rb:1"),
+            &wire("rb:2", ground),
+        ],
+    );
+    let green: Vec<bool> = (0..24).map(|bit| bit < 8).collect();
+    let red: Vec<bool> = (0..24).map(|bit| (8..16).contains(&bit)).collect();
+
+    board.led_frame(0, 5, &green);
+    board.led_frame(0, 4, &red);
+
+    assert_eq!(board.led_colors("a"), Some(&[(255, 0, 0)][..]));
+    assert_eq!(board.led_colors("b"), Some(&[(0, 255, 0)][..]));
+}
+
+#[test]
+fn a_led_frame_does_not_cross_pull_downs_through_ground() {
+    frames_stay_on_their_own_strip(&[], "esp:GND.1");
+}
+
+#[test]
+fn a_led_frame_does_not_cross_an_external_supplys_ground() {
+    let supply = part("psu", "litz-power-supply", "{}");
+    frames_stay_on_their_own_strip(&[&supply], "psu:-");
+}

@@ -798,8 +798,6 @@ impl esp_soc::SocBus for SocBus {
         self.inner.wifi_mac.link.attach_new(cfg, nat, &self.debug);
         Ok(())
     }
-    /// The S31 in AP mode. The virtual station is chip-independent; the
-    /// guest's own Wi-Fi library supplies the beacons and management replies.
     fn attach_nat(
         &mut self,
         nat: Option<esp_soc::nat::Nat>,
@@ -807,6 +805,8 @@ impl esp_soc::SocBus for SocBus {
     ) -> Result<(), String> {
         self.inner.wifi_mac.link.set_nat(nat, local_ntp)
     }
+    /// The S31 in AP mode. The virtual station is chip-independent; the
+    /// guest's own Wi-Fi library supplies the beacons and management replies.
     fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
         let log = self.debug.has("wifi-frames");
         self.inner
