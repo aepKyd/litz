@@ -226,3 +226,52 @@ fn the_nat_asks_the_router_for_a_name_and_relays_the_answer() {
         "the router's address"
     );
 }
+
+/// An SNTP client request from the guest to the gateway, as an Ethernet frame.
+fn sntp_request() -> Vec<u8> {
+    let mut frame = vec![0u8; 14 + 20 + 8 + 48];
+    frame[6..12].copy_from_slice(&GUEST_MAC);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    let ip = &mut frame[14..];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(20u16 + 8 + 48).to_be_bytes());
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&GUEST_IP);
+    ip[16..20].copy_from_slice(&HOST_IP);
+    ip[20..22].copy_from_slice(&GUEST_PORT.to_be_bytes());
+    ip[22..24].copy_from_slice(&123u16.to_be_bytes());
+    ip[24..26].copy_from_slice(&(8u16 + 48).to_be_bytes());
+    ip[28] = 0x23; // version 4, client
+    frame
+}
+
+/// The router itself has no SNTP service, so the gateway in front of it answers
+/// with the clock the diagram's router part names.
+#[test]
+fn the_gateway_answers_sntp_with_the_router_epoch() {
+    let circuit = litz_diagram::Circuit::from_json(
+        r#"{"version":1,"parts":[
+            {"id":"esp","type":"board-esp32-devkit-c-v4","attrs":{}},
+            {"id":"ap","type":"litz-wifi-router","attrs":{"epoch":"1798192500"}}
+        ],"connections":[]}"#,
+    )
+    .unwrap();
+    let registry = litz_catalog::Registry::builtin();
+    let flat = litz_board::FlatBoard::build(&circuit, &registry).unwrap();
+    let board = litz_board::Board::new(flat).unwrap();
+    let config = board.network().expect("the circuit has a network");
+
+    let mut net = esp_soc::net::VirtualNet::new(false);
+    net.nat = Some(Nat::with_transport(
+        false,
+        Box::new(litz_esp::EspRouter::new(config)),
+    ));
+    net.local_ntp = true;
+    net.epoch_us = config.access_points[0].epoch_s.map(|s| s * 1_000_000);
+
+    let frames = net.handle(&sntp_request(), 0);
+    let reply = frames.first().expect("an SNTP reply");
+    let transmit = u32::from_be_bytes(reply[14 + 20 + 8 + 40..][..4].try_into().unwrap());
+    // NTP counts from 1900.
+    assert_eq!(u64::from(transmit), 1_798_192_500 + 2_208_988_800);
+}

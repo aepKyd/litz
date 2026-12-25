@@ -349,6 +349,16 @@ pub struct Resistor {
 }
 
 impl Part for Resistor {
+    fn led_frame(&mut self, pin: PinId, _bits: &[bool]) -> Option<(PinId, usize)> {
+        if pin.0 == self.a {
+            Some((PinId(self.b), 0))
+        } else if pin.0 == self.b {
+            Some((PinId(self.a), 0))
+        } else {
+            None
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let other = if pin.0 == self.a {
             self.lb

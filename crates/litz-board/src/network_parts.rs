@@ -74,7 +74,7 @@ pub fn config(part: &FlatPart) -> Result<NetworkConfig, BuildError> {
             psk: attr(part, "psk"),
             channel,
             bssid: None,
-            epoch_s: None,
+            epoch_s: attr(part, "epoch").and_then(|v| v.parse().ok()),
         }],
         ..NetworkConfig::default()
     };

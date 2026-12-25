@@ -190,6 +190,23 @@ impl Part for NeoPixel {
         }
     }
 
+    fn led_colors(&self) -> Option<&[(u8, u8, u8)]> {
+        Some(&self.colors)
+    }
+
+    fn led_frame(&mut self, pin: PinId, bits: &[bool]) -> Option<(PinId, usize)> {
+        if pin.0 != self.din {
+            return None;
+        }
+        self.reset();
+        let own = bits.len().min(self.pixel_count * 24);
+        for &one in &bits[..own] {
+            self.bit(one);
+        }
+        self.reset();
+        Some((PinId(self.dout), own))
+    }
+
     fn state(&self) -> PartState {
         PartState::Led {
             lit: self.colors.iter().any(|color| *color != (0, 0, 0)),

@@ -167,3 +167,11 @@ fn the_secure_attributes_add_tls_and_websocket_ports() {
         Service::Tls { port: 8443, .. }
     ));
 }
+
+#[test]
+fn a_router_epoch_sets_the_network_clock() {
+    let attrs = r#"{"ssid":"litz","epoch":"1798192500"}"#;
+    let board = board(&[BOARD, &router("ap1", attrs)]).expect("the board builds");
+    let config = board.network().expect("the circuit has a network");
+    assert_eq!(config.access_points[0].epoch_s, Some(1_798_192_500));
+}

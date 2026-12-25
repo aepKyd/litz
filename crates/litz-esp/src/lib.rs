@@ -39,6 +39,8 @@ use litz_mcu::MemoryRegion;
     feature = "esp32p4",
     feature = "esp32s31"
 ))]
+#[cfg(all(test, feature = "esp32c3", feature = "esp32s31"))]
+mod network_tests;
 pub mod router;
 
 // The debug surface, the display capture and the GDB stub are siblings of
@@ -749,7 +751,9 @@ pub mod backend {
                     Rc::clone(&self.net_clock),
                 )),
             );
-            self.machine.bus.attach_wifi(aps[0].clone(), Some(nat))?;
+            self.machine.bus.attach_wifi(aps[0].clone(), None)?;
+            // The router has no SNTP service: the gateway answers it itself.
+            self.machine.bus.attach_nat(Some(nat), true)?;
             for ap in &aps[1..] {
                 self.machine.bus.add_wifi_ap(ap.clone())?;
             }
@@ -2009,6 +2013,7 @@ pub mod backend {
         }
 
         fn rmt_frame(&mut self, pin: u8, bits: &[bool]) {
+            self.board.borrow_mut().led_frame(self.index, pin, bits);
             if let Some(vendor) = &mut self.vendor {
                 vendor.rmt_frame(pin, bits);
             }

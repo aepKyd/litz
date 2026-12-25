@@ -161,6 +161,16 @@ pub trait Part {
         PartState::None
     }
 
+    /// The latched colours as `(r, g, b)`, for a part that is a strip of LEDs.
+    fn led_colors(&self) -> Option<&[(u8, u8, u8)]> {
+        None
+    }
+
+    /// A whole decoded LED frame on `pin`; returns the output pin and how many bits this part kept.
+    fn led_frame(&mut self, _pin: PinId, _bits: &[bool]) -> Option<(PinId, usize)> {
+        None
+    }
+
     /// Host interaction: a person pressed this part. Returns whether the part
     /// has such an input at all, so a UI can tell a button from an LED.
     fn press(&mut self, _pressed: bool) -> bool {

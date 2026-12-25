@@ -221,3 +221,31 @@ fn an_epaper_refresh_bumps_the_frame_version() {
     assert!(model.pixel(0, 0), "bit 7 of the first byte is lit");
     assert!(!model.pixel(1, 0), "the rest of the refreshed page is dark");
 }
+
+#[test]
+fn a_whole_led_frame_crosses_a_resistor_and_fills_a_chain() {
+    let devkit = part("esp", "board-esp32-devkit-c-v4", "{}");
+    let resistor = part("r", "litz-resistor", "{}");
+    let a = part("a", "litz-neopixel", r#"{"pixels":2}"#);
+    let b = part("b", "litz-neopixel", r#"{"pixels":2}"#);
+    let mut board = board(
+        &[&devkit, &resistor, &a, &b],
+        &[
+            &wire("esp:GPIO4", "r:1"),
+            &wire("r:2", "a:DIN"),
+            &wire("a:DOUT", "b:DIN"),
+        ],
+    );
+
+    // Four pixels as `(r, g, b)`; each goes out as G, R, B, high bit first.
+    let bits: Vec<bool> = [(1u8, 2u8, 3u8), (4, 5, 6), (7, 8, 9), (10, 11, 12)]
+        .iter()
+        .flat_map(|&(r, g, b)| [g, r, b])
+        .flat_map(|byte| (0..8).rev().map(move |bit| byte & (1 << bit) != 0))
+        .collect();
+    board.led_frame(0, 4, &bits);
+
+    assert_eq!(board.led_colors("a"), Some(&[(1, 2, 3), (4, 5, 6)][..]));
+    assert_eq!(board.led_colors("b"), Some(&[(7, 8, 9), (10, 11, 12)][..]));
+    assert_eq!(board.led_colors("r"), None);
+}

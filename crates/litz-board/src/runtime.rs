@@ -2968,6 +2968,33 @@ impl Board {
         &self.conflicts
     }
 
+    /// Carry a whole decoded LED frame along the wiring: through resistors, chains and forks.
+    pub fn led_frame(&mut self, board: u16, gpio: u8, bits: &[bool]) {
+        let mut todo = vec![(Endpoint::chip(board, gpio), 0usize)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((from, used)) = todo.pop() {
+            let Some(net) = self.flat.endpoint_net.get(&from).copied() else {
+                continue;
+            };
+            if used >= bits.len() || !seen.insert(net) {
+                continue;
+            }
+            for end in &self.flat.nets[net as usize] {
+                if let Endpoint::Part { part, pin } = *end
+                    && let Some((out, kept)) =
+                        self.parts[part as usize].led_frame(PinId(pin), &bits[used..])
+                {
+                    todo.push((Endpoint::Part { part, pin: out.0 }, used + kept));
+                }
+            }
+        }
+    }
+
+    pub fn led_colors(&self, id: &str) -> Option<&[(u8, u8, u8)]> {
+        let index = self.flat.parts.iter().position(|p| p.id == id)?;
+        self.parts[index].led_colors()
+    }
+
     pub fn state(&self, id: &str) -> Option<PartState> {
         let index = self.flat.parts.iter().position(|p| p.id == id)?;
         let state = self.parts[index].state();
