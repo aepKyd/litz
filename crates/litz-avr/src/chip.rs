@@ -115,6 +115,17 @@ pub struct AvrChip {
     /// The duty last published per compare-output pin, so a slice that did
     /// not touch a timer does not re-stamp the analog view.
     pwm: BTreeMap<u8, f64>,
+    /// What was last published for pads that are not outputs: `true` is a
+    /// pull-up, `false` a floating pad. Outputs are absent.
+    pulls: BTreeMap<u8, bool>,
+}
+
+/// Every pad as it comes out of reset: an input with no pull-up.
+fn floating(device: &Device) -> BTreeMap<u8, bool> {
+    (0..device.ports.len())
+        .flat_map(|port| (0..8).filter_map(move |bit| device.pin_of_port(port, bit)))
+        .map(|pin| (pin, false))
+        .collect()
 }
 
 /// Why one bounded slice of the machine came back.
@@ -124,6 +135,8 @@ enum Slice {
     Halted,
     Trap,
     Breakpoint(u32),
+    /// A pad changed: the board has to hear it at this cycle.
+    Edge,
 }
 
 impl AvrChip {
@@ -143,6 +156,7 @@ impl AvrChip {
             board: None,
             board_index: 0,
             pwm: BTreeMap::new(),
+            pulls: floating(device),
         }
     }
 
@@ -308,8 +322,8 @@ impl AvrChip {
                 Level::Low => self.machine.set_input(gpio, false),
                 // A floating pad has no level to apply. The AVR's external
                 // latch keeps its last value, which is the closest the core
-                // has to "released" (there is no pull-up model).
-                Level::HighZ => {}
+                // has to "released", unless its own pull-up lifts it.
+                Level::HighZ => self.machine.release_input(gpio),
             }
         }
     }
@@ -333,7 +347,24 @@ impl AvrChip {
         let Some(board) = &self.board else { return };
         let outputs = self.machine.take_outputs();
         let duties = self.machine.pwm_duties();
-        if outputs.is_empty() && duties.is_empty() && self.pwm.is_empty() {
+        let mut released = Vec::new();
+        for (gpio, pull) in self.machine.pulls() {
+            match pull {
+                None => {
+                    self.pulls.remove(&gpio);
+                }
+                Some(pull) => {
+                    // An output that turned into an input is absent here, so
+                    // it is published once and lets go of its strong drive.
+                    let driven = outputs.iter().any(|&(pin, _)| pin == gpio);
+                    let before = self.pulls.insert(gpio, pull);
+                    if driven || before != Some(pull) {
+                        released.push((gpio, pull));
+                    }
+                }
+            }
+        }
+        if outputs.is_empty() && released.is_empty() && duties.is_empty() && self.pwm.is_empty() {
             return;
         }
         let now = self.now_ns();
@@ -341,6 +372,14 @@ impl AvrChip {
         for (gpio, high) in outputs {
             let level = if high { Level::High } else { Level::Low };
             board.set_chip_output_on(self.board_index, gpio, Drive::strong(level), now);
+        }
+        for (gpio, pull) in released {
+            let drive = if pull {
+                Drive::weak(Level::High)
+            } else {
+                Drive::HIGH_Z
+            };
+            board.set_chip_output_on(self.board_index, gpio, drive, now);
         }
         for &gpio in self.pwm.keys() {
             if !duties.iter().any(|&(pin, _)| pin == gpio) {
@@ -402,6 +441,14 @@ impl AvrChip {
                 return Slice::Trap;
             }
             self.sync_bus_rates();
+            if self.board.is_some() && self.machine.take_pins_changed() {
+                if let Some(word) = self.break_at
+                    && self.machine.pc() == word
+                {
+                    return Slice::Breakpoint(word * 2);
+                }
+                return Slice::Edge;
+            }
         }
     }
 
@@ -542,6 +589,7 @@ impl Chip for AvrChip {
             self.advance_board_to_now();
 
             match stop {
+                Slice::Edge => continue,
                 Slice::Budget => {
                     if slice < remaining {
                         // A board event or host input ended the slice; go

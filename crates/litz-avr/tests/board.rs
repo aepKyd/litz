@@ -435,3 +435,213 @@ fn a_sensor_event_on_the_board_reaches_the_cpu() {
         "the board advanced to its 70 us event and PB5 went high before the budget ended"
     );
 }
+
+// -- pads: pull-ups, direction changes and edge times ----------------------
+
+/// `cbi A, b`, clear a bit in the low I/O space.
+fn cbi(address: u16, bit: u8) -> u16 {
+    0x9800 | (((address - 0x20) & 0x1f) << 3) | u16::from(bit)
+}
+
+/// Spin for `4 * count` cycles: `ldi` pair, then `sbiw r24, 1 ; brne .-4`.
+fn delay(count: u16) -> [u16; 4] {
+    let [low, high] = count.to_le_bytes();
+    [ldi(24, low), ldi(25, high), 0x9701, 0xf7f1]
+}
+
+/// Copy `PIND` into the first SRAM byte forever.
+fn mirror_pind() -> Vec<u16> {
+    let mut program = vec![in_from(16, addr::PIND - 0x20)];
+    program.extend_from_slice(&sts(16, 0x0100));
+    program.push(rjmp(-4));
+    program
+}
+
+/// `pinMode(2, INPUT_PULLUP)`, then [`mirror_pind`].
+fn pulled_up_mirror() -> Vec<u16> {
+    let mut program = vec![sbi(addr::PORTD, 2)];
+    program.extend(mirror_pind());
+    program
+}
+
+fn pd2(chip: &Atmega328p) -> bool {
+    chip.machine().sram()[0] & (1 << 2) != 0
+}
+
+/// A button straight from D2 to ground, with no resistor anywhere.
+fn bare_button() -> String {
+    diagram(
+        &[
+            r#"["uno:GPIO2","btn1:1.l","",[]]"#,
+            r#"["btn1:2.l","uno:GND.1","",[]]"#,
+        ],
+        &[r#"{"id":"btn1","type":"litz-pushbutton","attrs":{}}"#],
+    )
+}
+
+#[test]
+fn an_internal_pull_up_reads_high_on_an_unconnected_pin() {
+    let mut chip = chip_on(&diagram(&[], &[]));
+    boot(&mut chip, &pulled_up_mirror());
+    chip.run(100);
+    assert!(pd2(&chip));
+}
+
+#[test]
+fn a_button_to_ground_works_with_the_internal_pull_up() {
+    let mut chip = chip_on(&bare_button());
+    boot(&mut chip, &pulled_up_mirror());
+
+    chip.run(100);
+    assert!(pd2(&chip), "released");
+
+    for round in 0..2 {
+        chip.press("btn1", true);
+        chip.run(100);
+        assert!(!pd2(&chip), "pressed, round {round}");
+
+        chip.press("btn1", false);
+        chip.run(100);
+        assert!(pd2(&chip), "released again, round {round}");
+    }
+    assert!(chip.conflicts().is_empty(), "{:?}", chip.conflicts());
+}
+
+#[test]
+fn mcucr_pud_switches_the_pull_ups_off() {
+    // MCUCR.PUD is bit 4 of data address 0x55 on the ATmega328P.
+    let mut program = vec![ldi(16, 0x10)];
+    program.extend_from_slice(&sts(16, 0x55));
+    program.extend(pulled_up_mirror());
+    let mut chip = chip_on(&diagram(&[], &[]));
+    boot(&mut chip, &program);
+    chip.run(100);
+    assert!(!pd2(&chip));
+}
+
+#[test]
+fn an_output_turned_into_an_input_lets_go_of_its_pin() {
+    let diagram = diagram(
+        &[
+            r#"["uno:GPIO2","led1:A","",[]]"#,
+            r#"["led1:C","uno:GND.1","",[]]"#,
+        ],
+        &[r#"{"id":"led1","type":"litz-led","attrs":{}}"#],
+    );
+    // OUTPUT HIGH, wait, then INPUT with the latch cleared.
+    let mut program = vec![sbi(addr::DDRD, 2), sbi(addr::PORTD, 2)];
+    program.extend_from_slice(&delay(100));
+    program.extend_from_slice(&[cbi(addr::DDRD, 2), cbi(addr::PORTD, 2), RJMP_SELF]);
+    let mut chip = chip_on(&diagram);
+    boot(&mut chip, &program);
+
+    chip.run(100);
+    assert_eq!(chip.state("led1"), Some(PartState::Led { lit: true }));
+    chip.run(1_000);
+    assert_eq!(chip.state("led1"), Some(PartState::Led { lit: false }));
+    assert_eq!(chip.gpio_level(2), Some(Level::HighZ));
+}
+
+#[test]
+fn a_reboot_releases_outputs_and_keeps_what_the_board_holds() {
+    let mut chip = chip_on(&diagram(
+        &[
+            r#"["uno:GPIO2","btn1:1.l","",[]]"#,
+            r#"["btn1:2.l","uno:GND.1","",[]]"#,
+            r#"["uno:GPIO3","led1:A","",[]]"#,
+            r#"["led1:C","uno:GND.1","",[]]"#,
+        ],
+        &[
+            r#"{"id":"btn1","type":"litz-pushbutton","attrs":{}}"#,
+            r#"{"id":"led1","type":"litz-led","attrs":{}}"#,
+        ],
+    ));
+    chip.press("btn1", true);
+    let mut program = vec![sbi(addr::DDRD, 3), sbi(addr::PORTD, 3)];
+    program.extend(pulled_up_mirror());
+    boot(&mut chip, &program);
+    chip.run(100);
+    assert!(!pd2(&chip));
+    assert_eq!(chip.state("led1"), Some(PartState::Led { lit: true }));
+
+    // The next firmware leaves D3 alone; the button is still held down.
+    boot(&mut chip, &pulled_up_mirror());
+    chip.run(100);
+    assert!(!pd2(&chip), "the button still holds D2 low");
+    assert_eq!(chip.state("led1"), Some(PartState::Led { lit: false }));
+}
+
+#[test]
+fn a_press_raises_a_pin_change_flag_on_a_pulled_up_pin() {
+    // PCMSK2 and PCICR watch D2; clear what enabling the pull-up raised,
+    // then poll PCIFR.PCIF2 and leave a marker.
+    let mut program = vec![sbi(addr::PORTD, 2), ldi(16, 0x04)];
+    program.extend_from_slice(&sts(16, addr::PCMSK2));
+    program.extend_from_slice(&sts(16, addr::PCICR));
+    program.extend_from_slice(&delay(10));
+    program.extend_from_slice(&sts(16, addr::PCIFR));
+    program.extend_from_slice(&[
+        in_from(16, addr::PCIFR - 0x20),
+        sbrs(16, 2),
+        rjmp(-3),
+        ldi(17, 1),
+    ]);
+    program.extend_from_slice(&sts(17, 0x0100));
+    program.push(RJMP_SELF);
+
+    let mut chip = chip_on(&bare_button());
+    boot(&mut chip, &program);
+    chip.run(500);
+    assert_eq!(word_at(&chip, 0), 0, "nothing changed yet");
+    chip.press("btn1", true);
+    chip.run(500);
+    assert_eq!(word_at(&chip, 0), 1);
+}
+
+fn servo_on_d9() -> String {
+    diagram(
+        &[
+            r#"["uno:GPIO9","servo1:PWM","",[]]"#,
+            r#"["servo1:V+","uno:3V3","",[]]"#,
+            r#"["servo1:GND","uno:GND.1","",[]]"#,
+        ],
+        &[r#"{"id":"servo1","type":"litz-servo","attrs":{}}"#],
+    )
+}
+
+/// One `us`-microsecond pulse on D9 (PB1) at 16 MHz.
+fn pulse_on_d9(us: u16) -> Vec<u16> {
+    let mut program = vec![sbi(addr::DDRB, 1), sbi(addr::PORTB, 1)];
+    program.extend_from_slice(&delay(us * 4));
+    program.extend_from_slice(&[cbi(addr::PORTB, 1), RJMP_SELF]);
+    program
+}
+
+#[test]
+fn a_pulse_shorter_than_the_run_slice_keeps_its_width() {
+    for (us, degrees) in [(1_000, 45), (1_500, 90), (2_000, 135)] {
+        let mut chip = chip_on(&servo_on_d9());
+        boot(&mut chip, &pulse_on_d9(us));
+        // Ten milliseconds in one call, far longer than the pulse.
+        chip.run(160_000);
+        assert_eq!(
+            chip.state("servo1"),
+            Some(PartState::Servo { degrees }),
+            "{us} us"
+        );
+    }
+}
+
+#[test]
+fn identical_runs_give_identical_waveforms() {
+    let trace = || {
+        let mut chip = chip_on(&servo_on_d9());
+        chip.start_trace();
+        boot(&mut chip, &pulse_on_d9(1_500));
+        for _ in 0..10 {
+            chip.run(16_000);
+        }
+        (chip.vcd(), chip.state("servo1"))
+    };
+    assert_eq!(trace(), trace());
+}

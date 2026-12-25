@@ -162,6 +162,7 @@ impl Machine {
         let analog: [u32; 16] =
             core::array::from_fn(|channel| self.data.periph.adc.input(channel as u8));
         let reference = self.data.periph.adc.reference_microvolts();
+        let pads = self.data.periph.gpio.external();
         self.data = Data::new(self.device());
         self.data.periph.spi.set_cs_pin(spi_cs);
         self.data
@@ -173,6 +174,7 @@ impl Machine {
             self.data.periph.adc.set_input(channel as u8, microvolts);
         }
         self.data.periph.adc.set_reference(reference);
+        self.data.periph.restore_external(pads);
         if let Some(callback) = gpio {
             self.data.periph.gpio.set_callback(callback);
         }
@@ -460,6 +462,21 @@ impl Machine {
     /// How many watchdog timeouts have reset the core.
     pub fn watchdog_resets(&self) -> u64 {
         self.watchdog_resets
+    }
+
+    /// Stop driving a host-facing pin.
+    pub fn release_input(&mut self, pin: u8) {
+        self.data.periph.release_input(pin);
+    }
+
+    /// Whether any pad changed what it drives since the last call.
+    pub fn take_pins_changed(&mut self) -> bool {
+        self.data.periph.take_pins_changed()
+    }
+
+    /// Input pads and their pull-ups; `None` marks an output.
+    pub fn pulls(&self) -> Vec<(u8, Option<bool>)> {
+        self.data.periph.pulls().collect()
     }
 
     /// Output edges since the last call.

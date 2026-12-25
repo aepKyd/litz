@@ -259,6 +259,12 @@ pub struct Gpio {
     ddr: [u8; MAX_PORTS],
     port: [u8; MAX_PORTS],
     input: [u8; MAX_PORTS],
+    /// Pins the host holds at a level; the others float, and a pull-up wins.
+    held: [u8; MAX_PORTS],
+    /// Set when a write changed what some pad drives.
+    changed: bool,
+    /// `MCUCR.PUD`: every pull-up is off.
+    pull_ups_disabled: bool,
     /// Level a timer wants on a pin, when a compare output is connected.
     overridden: [Option<bool>; MAX_PORTS * 8],
     /// Last level reported per port/bit, so a callback sees edges only.
@@ -281,6 +287,9 @@ impl Gpio {
             ddr: [0; MAX_PORTS],
             port: [0; MAX_PORTS],
             input: [0; MAX_PORTS],
+            held: [0; MAX_PORTS],
+            changed: false,
+            pull_ups_disabled: false,
             overridden: [None; MAX_PORTS * 8],
             reported: [None; MAX_PORTS * 8],
             events: Vec::new(),
@@ -329,13 +338,28 @@ impl Gpio {
             let high = if self.ddr[port] & (1 << bit) != 0 {
                 self.driven_level(port, bit) == Some(true)
             } else {
-                self.input[port] & (1 << bit) != 0
+                let lifted = self.pull_ups(port) & !self.held[port];
+                (self.input[port] | lifted) & (1 << bit) != 0
             };
             if high {
                 value |= 1 << bit;
             }
         }
         value
+    }
+
+    /// The latch bits that switch a pull-up on where the pin is an input.
+    fn pull_ups(&self, port: usize) -> u8 {
+        if self.pull_ups_disabled {
+            0
+        } else {
+            self.port[port]
+        }
+    }
+
+    pub(crate) fn set_pull_ups_disabled(&mut self, disabled: bool) {
+        self.changed |= self.pull_ups_disabled != disabled;
+        self.pull_ups_disabled = disabled;
     }
 
     /// What the chip drives on one pin, or `None` when the pin is an input.
@@ -365,6 +389,7 @@ impl Gpio {
         if self.port_spec(port).is_none() {
             return;
         }
+        self.changed |= self.ddr[port] != value;
         self.ddr[port] = value;
         self.report(port);
     }
@@ -373,6 +398,7 @@ impl Gpio {
         if self.port_spec(port).is_none() {
             return;
         }
+        self.changed |= self.port[port] != value;
         self.port[port] = value;
         self.report(port);
     }
@@ -383,6 +409,7 @@ impl Gpio {
         if self.port_spec(port).is_none() {
             return;
         }
+        self.changed |= value != 0;
         self.port[port] ^= value;
         self.report(port);
     }
@@ -399,7 +426,48 @@ impl Gpio {
             } else {
                 self.input[port] &= !(1 << bit);
             }
+            self.held[port] |= 1 << bit;
         }
+    }
+
+    /// The host stops driving a pin. It keeps its last level unless the
+    /// firmware's pull-up lifts it.
+    pub fn release_input(&mut self, pin: u8) {
+        let device = self.device;
+        if let Some((port, bit)) = device.port_of_pin(pin)
+            && device.ports.get(port).is_some()
+        {
+            self.held[port] &= !(1 << bit);
+        }
+    }
+
+    /// Whether any pad changed what it drives since the last call.
+    pub fn take_changed(&mut self) -> bool {
+        core::mem::take(&mut self.changed)
+    }
+
+    /// The host's side of the pads: levels and which pins it holds.
+    pub(crate) fn external(&self) -> ([u8; MAX_PORTS], [u8; MAX_PORTS]) {
+        (self.input, self.held)
+    }
+
+    /// Put the host's side back after a chip reset, which does not change what
+    /// is wired to the pads. The pads themselves have all let go.
+    pub(crate) fn restore_external(&mut self, external: ([u8; MAX_PORTS], [u8; MAX_PORTS])) {
+        (self.input, self.held) = external;
+        self.changed = true;
+    }
+
+    /// Every input pad with its pull-up state, and `None` for outputs.
+    pub fn pulls(&self) -> impl Iterator<Item = (u8, Option<bool>)> + '_ {
+        let device = self.device;
+        (0..device.ports.len()).flat_map(move |port| {
+            (0..8u8).filter_map(move |bit| {
+                let pin = device.pin_of_port(port, bit)?;
+                let input = self.ddr[port] & (1 << bit) == 0;
+                Some((pin, input.then_some(self.pull_ups(port) & (1 << bit) != 0)))
+            })
+        })
     }
 
     /// The raw external input latch for a port, used by tests.
@@ -416,6 +484,7 @@ impl Gpio {
                 continue;
             }
             self.reported[index] = level;
+            self.changed = true;
             if let Some(high) = level
                 && let Some(pin) = device.pin_of_port(port, bit)
             {
@@ -1237,6 +1306,13 @@ impl Peripherals {
             }
         }
 
+        // MCUCR sits at 0x55 on every modelled part; PUD is bit 6 on the
+        // ATtiny85, whose MCUCR also holds the sleep bits, and bit 4 elsewhere.
+        if addr == addr::MCUCR_TINY {
+            let pud = if regs.mcu_control == addr { 6 } else { 4 };
+            self.gpio.set_pull_ups_disabled(value & (1 << pud) != 0);
+        }
+
         self.sync_oc();
         self.sample_pins();
         self.update_comparator();
@@ -1804,6 +1880,34 @@ impl Peripherals {
         self.sync_oc();
         self.sample_pins();
         self.update_comparator();
+    }
+
+    /// Carry the host's pad levels over from before a reset, without the
+    /// restored levels looking like edges.
+    pub(crate) fn restore_external(&mut self, external: ([u8; MAX_PORTS], [u8; MAX_PORTS])) {
+        self.gpio.restore_external(external);
+        for (port, pins) in self.last_pins.iter_mut().enumerate() {
+            if port < self.device.ports.len() {
+                *pins = self.gpio.pin(port);
+            }
+        }
+    }
+
+    /// Stop driving a host-facing pin.
+    pub fn release_input(&mut self, pin: u8) {
+        self.gpio.release_input(pin);
+        self.sample_pins();
+        self.update_comparator();
+    }
+
+    /// Whether any pad changed what it drives since the last call.
+    pub fn take_pins_changed(&mut self) -> bool {
+        self.gpio.take_changed()
+    }
+
+    /// Input pads and their pull-ups.
+    pub fn pulls(&self) -> impl Iterator<Item = (u8, Option<bool>)> + '_ {
+        self.gpio.pulls()
     }
 
     /// Set the voltage on an ADC channel, in microvolts.
