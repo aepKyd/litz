@@ -263,6 +263,8 @@ pub struct ClassicGpio {
     signal_out: [bool; 256],
     signal_oe: [bool; 256],
     rtc_pads: u64,
+    /// RTC_IO pull control: (pads it owns, pulled up, pulled down).
+    rtc_pulls: (u64, u64, u64),
     // Derived on pad/configuration changes, never by the IRQ polling path.
     level_pins: u64,
     level_status: u64,
@@ -287,6 +289,7 @@ impl ClassicGpio {
             signal_out: [false; 256],
             signal_oe: [false; 256],
             rtc_pads: 0,
+            rtc_pulls: (0, 0, 0),
             level_pins: 0,
             level_status: 0,
             irq_routes: [0; 4],
@@ -473,14 +476,29 @@ impl ClassicGpio {
             }
         }
     }
+    fn set_rtc_pulls(&mut self, pulls: (u64, u64, u64)) {
+        self.rtc_pulls = pulls;
+        for pin in 0..34 {
+            if pulls.0 & (1 << pin) != 0 {
+                self.sync_pull(pin);
+            }
+        }
+        self.refresh_level_status();
+    }
     fn sync_pull(&mut self, pin: usize) {
         if pin >= 34 || (self.external | self.rtc_pads) & (1 << pin) != 0 {
             return;
         }
         let cfg = self.mux(pin);
-        if cfg & (1 << 8) != 0 {
+        let (pads, up, down) = self.rtc_pulls;
+        let (up, down) = if pads & (1 << pin) != 0 {
+            (up & (1 << pin) != 0, down & (1 << pin) != 0)
+        } else {
+            (cfg & (1 << 8) != 0, cfg & (1 << 7) != 0)
+        };
+        if up {
             self.gpio.set_input(pin as u8, true);
-        } else if cfg & (1 << 7) != 0 {
+        } else if down {
             self.gpio.set_input(pin as u8, false);
         }
     }
@@ -1153,7 +1171,7 @@ impl Peripherals {
     pub(crate) fn restore_rtc_analog(&mut self, adc: ClassicAdc) {
         self.adc = adc;
         self.gpio.rtc_pads = self.adc.rtc_pad_mask();
-        self.gpio.refresh_level_status();
+        self.gpio.set_rtc_pulls(self.adc.rtc_pulls());
     }
     pub fn read32(&mut self, addr: u32) -> u32 {
         if (0x3ff0_00ec..=0x3ff0_0100).contains(&addr) {
@@ -1181,7 +1199,7 @@ impl Peripherals {
                 let old = self.gpio.driven_levels();
                 mmio::write32(self, addr, v);
                 self.gpio.rtc_pads = self.adc.rtc_pad_mask();
-                self.gpio.refresh_level_status();
+                self.gpio.set_rtc_pulls(self.adc.rtc_pulls());
                 self.gpio.note_driven(old);
                 return;
             }
@@ -1906,6 +1924,35 @@ mod tests {
         p.write32(0x3ff4_4024, 1 << 2);
         p.write32(0x3ff4_4008, 1 << 2);
         assert_eq!(p.read32(0x3ff4_403c) & (1 << 2), 1 << 2);
+    }
+
+    #[test]
+    fn rtc_pads_take_their_pulls_from_rtc_io() {
+        let mut p = Peripherals::new([0; 6]);
+        // Function GPIO with the input enabled and no IO_MUX pull.
+        p.write32(0x3ff4_9048, (2 << 12) | (1 << 9));
+        // GPIO4 is TOUCH_PAD0: RDE is bit 28, RUE bit 27.
+        p.write32(0x3ff4_8494, 1 << 28);
+        assert_eq!(p.read32(0x3ff4_403c) & (1 << 4), 0, "pulled down");
+        p.gpio.set_input(4, true);
+        assert_eq!(p.read32(0x3ff4_403c) & (1 << 4), 1 << 4);
+        p.gpio.release_input(4);
+        assert_eq!(p.read32(0x3ff4_403c) & (1 << 4), 0, "released");
+        p.write32(0x3ff4_8494, 1 << 27);
+        assert_eq!(p.read32(0x3ff4_403c) & (1 << 4), 1 << 4, "pulled up");
+    }
+
+    #[test]
+    fn the_crystal_pads_share_one_pull_register() {
+        let mut p = Peripherals::new([0; 6]);
+        // GPIO32 and GPIO33 as GPIOs with the input enabled; IO_MUX at 0x1c, 0x20.
+        p.write32(0x3ff4_901c, (2 << 12) | (1 << 9));
+        p.write32(0x3ff4_9020, (2 << 12) | (1 << 9));
+        // XTAL_32K_PAD: GPIO32 has RUE 22 and RDE 23, GPIO33 has RUE 27 and RDE 28.
+        p.write32(0x3ff4_848c, 1 << 22 | 1 << 28);
+        assert_eq!(p.read32(0x3ff4_4040) & 3, 1, "32 up, 33 down");
+        p.write32(0x3ff4_848c, 1 << 23 | 1 << 27);
+        assert_eq!(p.read32(0x3ff4_4040) & 3, 2, "32 down, 33 up");
     }
 
     #[test]

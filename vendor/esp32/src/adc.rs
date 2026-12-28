@@ -193,6 +193,24 @@ impl ClassicAdc {
         (self.rtc_io.read(off) & (1 << mux) != 0).then_some(pin)
     }
 
+    /// The pads whose pulls RTC_IO controls, and which of them are pulled up and down. On the
+    /// classic ESP32 an RTC pad ignores IO_MUX FUN_WPU/FUN_WPD, in digital mode too.
+    /// IDF v5.5.4 rtc_io_reg.h: RUE and RDE are bits 27 and 28, except for GPIO32, which
+    /// shares the crystal pad register with GPIO33 and has bits 22 and 23.
+    pub(crate) fn rtc_pulls(&self) -> (u64, u64, u64) {
+        PADS.iter()
+            .filter(|&&(_, off, _)| off >= 0x84)
+            .fold((0, 0, 0), |(pads, up, down), &(pin, off, _)| {
+                let v = self.rtc_io.read(off);
+                let rue = if pin == 32 { 22 } else { 27 };
+                (
+                    pads | 1 << pin,
+                    up | u64::from(v & (1 << rue) != 0) << pin,
+                    down | u64::from(v & (1 << (rue + 1)) != 0) << pin,
+                )
+            })
+    }
+
     pub fn rtc_pad_mask(&self) -> u64 {
         PADS.iter().fold(0, |mask, &(pin, off, mux)| {
             mask | if self.rtc_io.read(off) & (1 << mux) != 0 {
