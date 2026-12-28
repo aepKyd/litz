@@ -1,9 +1,10 @@
 //! Resolving levels and running the parts.
 //!
 //! A change on one net can change a part's drive, which changes another net.
-//! Within a tick the board is settled to a fixed point: recompute every net,
-//! notify the parts on nets that moved, repeat. Eight passes is far more than
-//! any passive network of this size needs; not converging is itself a fault.
+//! Within a tick the board is settled to a fixed point: solve every net, notify
+//! the parts on nets that moved, repeat. Passive parts are solved as a whole in
+//! [`crate::wiring`], so a pass is needed only per active part a change goes
+//! through. Not converging is itself a fault.
 
 use crate::BuildError;
 use crate::analog::{self, AnalogConfig, AnalogSolution};
@@ -15,8 +16,9 @@ use crate::pixels::Framebuffer;
 use crate::probe::{self, Channel, Probe};
 use crate::storage::MicroSd;
 use crate::waveform;
+use crate::wiring::{self, Drivers, Wiring};
 use crate::{amps, devices, parts};
-use litz_core::{Drive, Level, Part, PartState, PinId, Strength, TICKS_PER_SEC, Tick};
+use litz_core::{Drive, Level, Part, PartState, PinId, TICKS_PER_SEC, Tick};
 use litz_diagram::PinKind;
 use litz_radio::{RadioHub, RadioHubHandle};
 use litz_spice::{AcSweep, ModelLibrary, Solution, VendorModel, VendorRegistry};
@@ -24,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-const MAX_SETTLE_ITERATIONS: usize = 8;
+const MAX_SETTLE_ITERATIONS: usize = 32;
 /// How many rounds of "advance every due part, settle, look again" one call
 /// may take. A part that keeps scheduling events in the past is a bug, not a
 /// reason to hang a test. The budget is generous because a millisecond with a
@@ -170,6 +172,8 @@ pub struct Board {
     /// A station that polls later than its own clock sees frames the air has
     /// already carried, without making the air travel backwards.
     radio_clock: RefCell<Tick>,
+    /// Which net each part pin is on, for the passive network.
+    wiring: Wiring,
     net_level: Vec<Level>,
     /// The chip's drive per `(board, GPIO)`. Board 0 is the one every
     /// existing single-chip backend addresses; a second board's pin with the
@@ -378,6 +382,7 @@ impl Board {
             vendor_models.insert(model);
         }
         let mut board = Self {
+            wiring: Wiring::new(&flat),
             net_level: vec![Level::HighZ; flat.nets.len()],
             powered: power_switch.clone(),
             power_switch,
@@ -3690,33 +3695,32 @@ impl Board {
     fn settle(&mut self, now: Tick) -> bool {
         self.now = now;
         let mut converged = false;
+        let mut shorts = Vec::new();
         for _ in 0..MAX_SETTLE_ITERATIONS {
             let mut changed = false;
-            {
-                let Self {
-                    flat,
-                    parts,
-                    net_level,
-                    chip_drive,
-                    trace,
-                    powered,
-                    power_switch,
-                    ..
-                } = self;
-                for (id, members) in flat.nets.iter().enumerate() {
-                    let level = resolve(flat, members, chip_drive, parts, powered, power_switch)
-                        .unwrap_or(Level::HighZ);
-                    if level != net_level[id] {
-                        net_level[id] = level;
-                        changed = true;
-                        if let Some(trace) = trace {
-                            trace.push((now, id as u16, level));
-                        }
-                        for endpoint in members {
-                            if let Endpoint::Part { part, pin } = *endpoint {
-                                parts[part as usize].set_pin(PinId(pin), level, now);
-                            }
-                        }
+            let solved = wiring::solve(
+                &self.wiring,
+                &Drivers {
+                    flat: &self.flat,
+                    chips: &self.chip_drive,
+                    parts: &self.parts,
+                    powered: &self.powered,
+                    power_switch: &self.power_switch,
+                },
+            );
+            shorts = solved.shorts;
+            for (id, level) in solved.levels.into_iter().enumerate() {
+                if level == self.net_level[id] {
+                    continue;
+                }
+                self.net_level[id] = level;
+                changed = true;
+                if let Some(trace) = &mut self.trace {
+                    trace.push((now, id as u16, level));
+                }
+                for endpoint in &self.flat.nets[id] {
+                    if let Endpoint::Part { part, pin } = *endpoint {
+                        self.parts[part as usize].set_pin(PinId(pin), level, now);
                     }
                 }
             }
@@ -3736,24 +3740,14 @@ impl Board {
         if !converged {
             conflicts.push(Conflict {
                 net: u16::MAX,
-                detail: "the board did not settle; a passive loop is feeding itself".into(),
+                detail: "the board did not settle; a loop of parts is feeding itself".into(),
             });
         }
-        for (id, members) in self.flat.nets.iter().enumerate() {
-            if let Err(detail) = resolve(
-                &self.flat,
-                members,
-                &self.chip_drive,
-                &self.parts,
-                &self.powered,
-                &self.power_switch,
-            ) {
-                conflicts.push(Conflict {
-                    net: id as u16,
-                    detail,
-                });
-            }
-        }
+        conflicts.extend(
+            shorts
+                .into_iter()
+                .map(|(net, detail)| Conflict { net, detail }),
+        );
         self.conflicts = conflicts;
 
         let mut pending = std::mem::take(&mut self.pending_inputs);
@@ -3863,109 +3857,5 @@ fn vcd_value(level: Level) -> char {
         Level::Low => '0',
         Level::High => '1',
         Level::HighZ => 'z',
-    }
-}
-
-fn resolve(
-    flat: &FlatBoard,
-    members: &[Endpoint],
-    chip_drive: &BTreeMap<(u16, u8), Drive>,
-    parts: &[Box<dyn Part>],
-    powered: &[bool],
-    power_switch: &[bool],
-) -> Result<Level, String> {
-    let mut strong: Option<(Level, Endpoint)> = None;
-    let mut weak: Option<(Level, Endpoint)> = None;
-    let mut weak_split = false;
-    for &endpoint in members {
-        let drive = match endpoint {
-            Endpoint::Chip(_) | Endpoint::ChipOn { .. } => {
-                // `chip_pin` never fails for these two arms; the board index
-                // is what keeps two GPIO 4s apart in the drive map. A chip
-                // that has lost power holds nothing back: its pads load
-                // toward ground through their protection diodes, the same
-                // bleed a dead rail has. Weak, so a part or another board
-                // still decides the net, and a passive that was mirroring the
-                // dead pad's last level cannot keep itself alive.
-                let (board, gpio) = endpoint.chip_pin().expect("chip endpoint");
-                if powered.get(usize::from(board)).copied().unwrap_or(true) {
-                    chip_drive
-                        .get(&(board, gpio))
-                        .copied()
-                        .unwrap_or(Drive::HIGH_Z)
-                } else {
-                    Drive::weak(Level::Low)
-                }
-            }
-            Endpoint::Part { part, pin } => parts[part as usize].drive(PinId(pin)),
-            Endpoint::Rail(rail) => Drive::strong(rail.level()),
-            Endpoint::BoardRail { board, rail } => {
-                let board = usize::from(board);
-                let live = match rail {
-                    // The regulator output exists only while the board runs.
-                    crate::Rail::V33 => powered.get(board).copied().unwrap_or(true),
-                    // The supply pins are the board's input. A board that is
-                    // switched on feeds them; otherwise an external source on
-                    // the wire decides, and a floating pin drives nothing.
-                    crate::Rail::V5 | crate::Rail::Vin => {
-                        power_switch.get(board).copied().unwrap_or(true)
-                    }
-                    crate::Rail::Gnd => true,
-                };
-                if live {
-                    Drive::strong(rail.level())
-                } else {
-                    // A dead rail does not float: its load and bleed path hold
-                    // it near ground. Weak, so anything that supplies the
-                    // board from outside still wins.
-                    Drive::weak(Level::Low)
-                }
-            }
-        };
-        if !drive.is_driving() {
-            continue;
-        }
-        let slot = match drive.strength {
-            Strength::Strong => &mut strong,
-            Strength::Weak => &mut weak,
-        };
-        match slot {
-            None => *slot = Some((drive.level, endpoint)),
-            Some((level, _)) if *level == drive.level => {}
-            Some((_, first)) if drive.strength == Strength::Strong => {
-                return Err(format!(
-                    "{} and {} drive the net to opposite levels",
-                    describe(flat, *first),
-                    describe(flat, endpoint)
-                ));
-            }
-            // Two resistors pulling apart is a divider, not a fault: legal
-            // hardware holding an indeterminate level. Two states cannot say
-            // "half way", so the net reads as floating.
-            Some(_) => weak_split = true,
-        }
-    }
-    Ok(match strong {
-        Some((level, _)) => level,
-        None if weak_split => Level::HighZ,
-        None => weak.map_or(Level::HighZ, |(level, _)| level),
-    })
-}
-
-fn describe(flat: &FlatBoard, endpoint: Endpoint) -> String {
-    match endpoint {
-        // Board 0 keeps the wording every existing conflict message used; a
-        // second board is named so a short between two boards is readable.
-        Endpoint::Chip(gpio) => format!("chip GPIO{gpio}"),
-        Endpoint::ChipOn { board, pin } => format!("chip {board} GPIO{pin}"),
-        Endpoint::Rail(rail) => format!("{rail:?}"),
-        Endpoint::BoardRail { board, rail } => {
-            format!("board {board} {}", rail.header_name())
-        }
-        Endpoint::Part { part, pin } => {
-            let p = &flat.parts[part as usize];
-            let name = p.pins.get(pin as usize).map(String::as_str).unwrap_or("?");
-            format!("{}:{name}", p.id)
-        }
     }
 }

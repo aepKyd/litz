@@ -146,6 +146,11 @@ pub trait Part {
     /// What this pin drives onto its net. `HIGH_Z` when the part only listens.
     fn drive(&self, pin: PinId) -> Drive;
 
+    /// The pin pairs this part joins right now without driving them: a closed
+    /// contact (`None`) or a resistance in ohms. The board solves these as one
+    /// network and does not ask [`Part::drive`] about the pins named here.
+    fn links(&self, _each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {}
+
     /// Called for every level change on a net this part is attached to.
     fn set_pin(&mut self, pin: PinId, level: Level, now: Tick);
 

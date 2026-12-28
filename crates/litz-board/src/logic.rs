@@ -497,6 +497,13 @@ impl Cd4051 {
 }
 
 impl Part for Cd4051 {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        if let Some(channel) = self.selected() {
+            let channel = self.channels[usize::from(channel)];
+            each(PinId(self.common), PinId(channel), Some(125.0));
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let Some(channel) = self.selected().map(usize::from) else {
             return Drive::HIGH_Z;

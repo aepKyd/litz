@@ -2574,7 +2574,9 @@ fn part_model(
 
     match engine.as_str() {
         "resistor" => {
-            let ohms = attr("value").and_then(parse_resistance).unwrap_or(220.0);
+            let ohms = attr("value")
+                .and_then(parse_resistance)
+                .unwrap_or(DEFAULT_RESISTOR_OHMS);
             Some(Model::Resistor {
                 part: index,
                 a: net(pin(&["1"]).or(Some(0))),
@@ -3227,6 +3229,9 @@ fn crystal_values(hz: f64, load: f64, c0: f64, esr: f64) -> CrystalValues {
         c0,
     }
 }
+
+/// A resistor whose value is missing or unreadable.
+pub(crate) const DEFAULT_RESISTOR_OHMS: f64 = 220.0;
 
 pub(crate) fn parse_resistance(text: &str) -> Option<f64> {
     let cleaned = text.trim().replace([' ', '_'], "");

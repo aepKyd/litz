@@ -92,6 +92,14 @@ impl DipSwitch {
 }
 
 impl Part for DipSwitch {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        for (slot, &(a, b)) in self.contacts.iter().enumerate() {
+            if self.is_closed(slot) {
+                each(PinId(a), PinId(b), None);
+            }
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let Some((slot, second)) = self.position(pin.0) else {
             return Drive::HIGH_Z;
@@ -495,6 +503,12 @@ impl MembraneKeypad {
 }
 
 impl Part for MembraneKeypad {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        for &(row, column) in &self.pressed {
+            each(PinId(self.rows[row]), PinId(self.columns[column]), None);
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let Some(slot) = self.slot(pin.0) else {
             return Drive::HIGH_Z;
@@ -568,6 +582,12 @@ impl TiltSwitch {
 }
 
 impl Part for TiltSwitch {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        if self.tilted {
+            each(PinId(self.a), PinId(self.b), None);
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         if !self.tilted {
             return Drive::HIGH_Z;

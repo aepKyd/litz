@@ -60,6 +60,11 @@ pub(crate) fn build_with_controls(
             Ok(Box::new(Resistor {
                 a: 0,
                 b: 1,
+                ohms: part
+                    .attrs
+                    .get("value")
+                    .and_then(|text| crate::analog::parse_resistance(text))
+                    .unwrap_or(crate::analog::DEFAULT_RESISTOR_OHMS),
                 la: Level::HighZ,
                 lb: Level::HighZ,
             }))
@@ -344,11 +349,16 @@ impl Part for Led {
 pub struct Resistor {
     a: u16,
     b: u16,
+    ohms: f64,
     la: Level,
     lb: Level,
 }
 
 impl Part for Resistor {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        each(PinId(self.a), PinId(self.b), Some(self.ohms));
+    }
+
     fn led_frame(&mut self, pin: PinId, _bits: &[bool]) -> Option<(PinId, usize)> {
         if pin.0 == self.a {
             Some((PinId(self.b), 0))
@@ -416,6 +426,14 @@ impl Pushbutton {
 }
 
 impl Part for Pushbutton {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        each(PinId(self.legs[0]), PinId(self.legs[1]), None);
+        each(PinId(self.legs[2]), PinId(self.legs[3]), None);
+        if self.pressed {
+            each(PinId(self.legs[0]), PinId(self.legs[2]), None);
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         if !self.pressed {
             return Drive::HIGH_Z;
@@ -487,6 +505,7 @@ mod tests {
         let mut r = Resistor {
             a: 0,
             b: 1,
+            ohms: 220.0,
             la: Level::HighZ,
             lb: Level::HighZ,
         };

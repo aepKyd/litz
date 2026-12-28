@@ -91,6 +91,7 @@ pub mod timing;
 pub mod touch;
 pub mod tpa;
 pub mod waveform;
+mod wiring;
 pub mod wonderswan;
 pub mod yac512;
 pub mod ym2151;

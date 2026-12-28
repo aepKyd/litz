@@ -306,3 +306,133 @@ fn a_trace_records_net_transitions_as_vcd() {
     assert!(vcd.contains("0n0"), "the low level is in the dump: {vcd}");
     assert!(board.trace_len() >= 3, "{}", board.trace_len());
 }
+
+/// A pull-up behind the pin, a series resistor and a button to ground. The
+/// button is a conductor, not a driver: it must not push the pulled-up level
+/// into the ground net.
+#[test]
+fn a_button_behind_a_series_resistor_pulls_the_pin_low() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"r1","type":"litz-resistor","attrs":{"value":"1000"}}"#,
+            r#"{"id":"btn1","type":"litz-pushbutton","attrs":{}}"#,
+        ],
+        &[
+            r#"["esp:GPIO9","r1:1","",[]]"#,
+            r#"["r1:2","btn1:1.l","",[]]"#,
+            r#"["btn1:2.l","esp:GND.1","",[]]"#,
+        ],
+    );
+    board.set_chip_output(9, Drive::weak(Level::High), 0);
+    assert_eq!(board.chip_level_on(0, 9), Some(Level::High));
+    for _ in 0..2 {
+        board.press("btn1", true, 0);
+        assert_eq!(board.chip_level_on(0, 9), Some(Level::Low), "pressed");
+        assert!(board.conflicts().is_empty(), "{:?}", board.conflicts());
+        board.press("btn1", false, 0);
+        assert_eq!(board.chip_level_on(0, 9), Some(Level::High), "released");
+    }
+}
+
+/// Nothing drives the wire once the pin lets go, so the resistor has no level
+/// to pass and the LED goes out.
+#[test]
+fn a_released_pin_does_not_keep_its_level_through_a_resistor() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"r1","type":"litz-resistor","attrs":{}}"#,
+            r#"{"id":"led1","type":"litz-led","attrs":{}}"#,
+        ],
+        &[
+            r#"["esp:GPIO8","r1:1","",[]]"#,
+            r#"["r1:2","led1:A","",[]]"#,
+            r#"["led1:C","esp:GND.1","",[]]"#,
+        ],
+    );
+    board.set_chip_output(8, Drive::strong(Level::High), 0);
+    assert_eq!(board.state("led1"), Some(PartState::Led { lit: true }));
+    board.set_chip_output(8, Drive::HIGH_Z, 0);
+    assert_eq!(board.chip_level_on(0, 8), Some(Level::HighZ));
+    assert_eq!(board.state("led1"), Some(PartState::Led { lit: false }));
+}
+
+/// The two contacts of a held button do not hold each other either.
+#[test]
+fn a_held_button_does_not_remember_a_level() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"btn1","type":"litz-pushbutton","attrs":{}}"#,
+        ],
+        &[
+            r#"["esp:GPIO8","btn1:1.l","",[]]"#,
+            r#"["btn1:2.l","esp:GPIO9","",[]]"#,
+        ],
+    );
+    board.press("btn1", true, 0);
+    board.set_chip_output(8, Drive::strong(Level::High), 0);
+    assert_eq!(board.chip_level_on(0, 9), Some(Level::High));
+    board.set_chip_output(8, Drive::HIGH_Z, 0);
+    assert_eq!(board.chip_level_on(0, 9), Some(Level::HighZ));
+}
+
+/// What a resistor to ground does against an internal pull-up depends on its
+/// value: 10 kΩ wins, 470 kΩ does not.
+#[test]
+fn an_external_resistor_is_weighed_against_an_internal_pull_up() {
+    for (value, expected) in [("10k", Level::Low), ("470k", Level::High)] {
+        let resistor =
+            format!(r#"{{"id":"r1","type":"litz-resistor","attrs":{{"value":"{value}"}}}}"#);
+        let mut board = board(
+            &[BOARD, &resistor],
+            &[
+                r#"["esp:GPIO9","r1:1","",[]]"#,
+                r#"["r1:2","esp:GND.1","",[]]"#,
+            ],
+        );
+        board.set_chip_output(9, Drive::weak(Level::High), 0);
+        assert_eq!(board.chip_level_on(0, 9), Some(expected), "{value}");
+    }
+}
+
+/// The usual 5 V to 3.3 V divider still carries the signal.
+#[test]
+fn a_level_shifting_divider_passes_both_levels() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"r1","type":"litz-resistor","attrs":{"value":"1k"}}"#,
+            r#"{"id":"r2","type":"litz-resistor","attrs":{"value":"2k"}}"#,
+        ],
+        &[
+            r#"["esp:GPIO8","r1:1","",[]]"#,
+            r#"["r1:2","esp:GPIO9","",[]]"#,
+            r#"["esp:GPIO9","r2:1","",[]]"#,
+            r#"["r2:2","esp:GND.1","",[]]"#,
+        ],
+    );
+    board.set_chip_output(8, Drive::strong(Level::High), 0);
+    assert_eq!(board.chip_level_on(0, 9), Some(Level::High));
+    board.set_chip_output(8, Drive::strong(Level::Low), 0);
+    assert_eq!(board.chip_level_on(0, 9), Some(Level::Low));
+}
+
+/// A pressed button between the rails is a real short and is reported.
+#[test]
+fn a_button_across_the_rails_is_a_short() {
+    let mut board = board(
+        &[
+            BOARD,
+            r#"{"id":"btn1","type":"litz-pushbutton","attrs":{}}"#,
+        ],
+        &[
+            r#"["esp:3V3","btn1:1.l","",[]]"#,
+            r#"["btn1:2.l","esp:GND.1","",[]]"#,
+        ],
+    );
+    assert!(board.conflicts().is_empty());
+    board.press("btn1", true, 0);
+    assert_eq!(board.conflicts().len(), 1, "{:?}", board.conflicts());
+}

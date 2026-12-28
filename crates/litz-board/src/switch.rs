@@ -49,6 +49,14 @@ impl SlideSwitch {
 }
 
 impl Part for SlideSwitch {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        each(
+            PinId(self.pins[COMMON]),
+            PinId(self.pins[self.selected()]),
+            None,
+        );
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let source = match self.role(pin.0) {
             Some(COMMON) => self.selected(),

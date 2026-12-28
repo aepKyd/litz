@@ -786,6 +786,12 @@ impl DpdtRelay {
 }
 
 impl Part for DpdtRelay {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        for contacts in &self.poles {
+            each(PinId(contacts[1]), PinId(contacts[self.selected()]), None);
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         for (pole, contacts) in self.poles.iter().enumerate() {
             let selected = self.selected();
@@ -930,6 +936,13 @@ impl Cd4067 {
 }
 
 impl Part for Cd4067 {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        if let Some(channel) = self.selected() {
+            let channel = self.channels[usize::from(channel)];
+            each(PinId(self.common), PinId(channel), Some(70.0));
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let Some(channel) = self.selected().map(usize::from) else {
             return Drive::HIGH_Z;
@@ -997,6 +1010,12 @@ impl Fuse {
 }
 
 impl Part for Fuse {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        if !self.blown {
+            each(PinId(self.a), PinId(self.b), Some(1.0));
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         if self.blown {
             return Drive::HIGH_Z;
@@ -1099,6 +1118,14 @@ impl DipBank {
 }
 
 impl Part for DipBank {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        for (slot, &(first, second)) in self.contacts.iter().enumerate() {
+            if self.is_closed(slot) {
+                each(PinId(first), PinId(second), None);
+            }
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let Some((slot, second)) = self.position(pin.0) else {
             return Drive::HIGH_Z;
@@ -1178,6 +1205,13 @@ impl LevelShifter {
 }
 
 impl Part for LevelShifter {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        // The pass transistor of a channel, switched on.
+        for &(low, high) in &self.channels {
+            each(PinId(low), PinId(high), Some(10.0));
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         match self.channel(pin.0) {
             Some((slot, false)) => weak(self.levels[slot].1),

@@ -868,6 +868,11 @@ impl Default for Relay {
 }
 
 impl Part for Relay {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        let throw = if self.on { self.no } else { self.nc };
+        each(PinId(self.com), PinId(throw), None);
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let source = if pin.0 == self.com {
             Some(self.selected())
@@ -1722,6 +1727,14 @@ impl Default for LatchingPushbutton {
 }
 
 impl Part for LatchingPushbutton {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        each(PinId(self.legs[0]), PinId(self.legs[1]), None);
+        each(PinId(self.legs[2]), PinId(self.legs[3]), None);
+        if self.latched {
+            each(PinId(self.legs[0]), PinId(self.legs[2]), None);
+        }
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         if !self.latched {
             return Drive::HIGH_Z;
@@ -1812,6 +1825,10 @@ impl Inductor {
 }
 
 impl Part for Inductor {
+    fn links(&self, each: &mut dyn FnMut(PinId, PinId, Option<f64>)) {
+        each(PinId(self.a), PinId(self.b), Some(1.0));
+    }
+
     fn drive(&self, pin: PinId) -> Drive {
         let other = if pin.0 == self.a {
             self.lb
