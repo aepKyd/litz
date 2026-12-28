@@ -336,10 +336,12 @@ impl Timer {
 
     // -- counting -----------------------------------------------------------
 
-    pub(crate) fn advance(&mut self, cycles: u64) {
+    /// Whether the counter ticked: without a tick the compare outputs cannot
+    /// have moved.
+    pub(crate) fn advance(&mut self, cycles: u64) -> bool {
         let divisor = u64::from(self.prescaler());
         if divisor == 0 {
-            return;
+            return false;
         }
         self.accumulator = self.accumulator.saturating_add(cycles);
         let mut ticks = self.accumulator / divisor;
@@ -353,6 +355,7 @@ impl Timer {
         for _ in 0..ticks {
             self.tick();
         }
+        ticks != 0
     }
 
     fn overflow(&mut self) {

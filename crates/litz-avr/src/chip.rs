@@ -118,6 +118,8 @@ pub struct AvrChip {
     /// What was last published for pads that are not outputs: `true` is a
     /// pull-up, `false` a floating pad. Outputs are absent.
     pulls: BTreeMap<u8, bool>,
+    /// The I2C and SPI rates last passed to the board.
+    bus_rates: Option<(u32, u32)>,
 }
 
 /// Every pad as it comes out of reset: an input with no pull-up.
@@ -157,6 +159,7 @@ impl AvrChip {
             board_index: 0,
             pwm: BTreeMap::new(),
             pulls: floating(device),
+            bus_rates: None,
         }
     }
 
@@ -179,6 +182,7 @@ impl AvrChip {
         self.install_bus_bridge(Rc::clone(&board), index);
         self.board = Some(board);
         self.board_index = index;
+        self.bus_rates = None;
         self
     }
 
@@ -299,6 +303,11 @@ impl AvrChip {
         let cpu_hz = (self.device.cpu_hz as u32) / periph.clock_divisor();
         let i2c = periph.twi.scl_hz(cpu_hz);
         let spi = periph.spi.clock_hz(cpu_hz);
+        // This runs after every instruction, and the rates hardly ever change.
+        if self.bus_rates == Some((i2c, spi)) {
+            return;
+        }
+        self.bus_rates = Some((i2c, spi));
         let mut board = board.borrow_mut();
         board.set_i2c_hz(self.board_index, I2C_CONTROLLER, i2c);
         board.set_spi_hz(self.board_index, SPI_CONTROLLER, spi);

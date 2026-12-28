@@ -265,10 +265,14 @@ pub struct Gpio {
     changed: bool,
     /// `MCUCR.PUD`: every pull-up is off.
     pull_ups_disabled: bool,
-    /// Level a timer wants on a pin, when a compare output is connected.
-    overridden: [Option<bool>; MAX_PORTS * 8],
-    /// Last level reported per port/bit, so a callback sees edges only.
-    reported: [Option<bool>; MAX_PORTS * 8],
+    /// Pins a connected compare output drives, and the levels it wants there.
+    /// Kept as bit masks: [`Gpio::pin`] runs after every instruction.
+    override_mask: [u8; MAX_PORTS],
+    override_level: [u8; MAX_PORTS],
+    /// Driven pins and their levels as last reported, so a callback sees edges
+    /// only.
+    reported_mask: [u8; MAX_PORTS],
+    reported_level: [u8; MAX_PORTS],
     events: Vec<(u8, bool)>,
     callback: Option<Box<dyn FnMut(u8, bool)>>,
 }
@@ -290,8 +294,10 @@ impl Gpio {
             held: [0; MAX_PORTS],
             changed: false,
             pull_ups_disabled: false,
-            overridden: [None; MAX_PORTS * 8],
-            reported: [None; MAX_PORTS * 8],
+            override_mask: [0; MAX_PORTS],
+            override_level: [0; MAX_PORTS],
+            reported_mask: [0; MAX_PORTS],
+            reported_level: [0; MAX_PORTS],
             events: Vec::new(),
             callback: None,
         }
@@ -333,19 +339,15 @@ impl Gpio {
         if self.port_spec(port).is_none() {
             return 0;
         }
-        let mut value = 0u8;
-        for bit in 0..8u8 {
-            let high = if self.ddr[port] & (1 << bit) != 0 {
-                self.driven_level(port, bit) == Some(true)
-            } else {
-                let lifted = self.pull_ups(port) & !self.held[port];
-                (self.input[port] | lifted) & (1 << bit) != 0
-            };
-            if high {
-                value |= 1 << bit;
-            }
-        }
-        value
+        let lifted = self.pull_ups(port) & !self.held[port];
+        let outputs = self.ddr[port];
+        (self.output_levels(port) & outputs) | ((self.input[port] | lifted) & !outputs)
+    }
+
+    /// The level each pin of a port would drive if `DDR` made it an output.
+    fn output_levels(&self, port: usize) -> u8 {
+        let timer = self.override_mask[port];
+        (self.port[port] & !timer) | (self.override_level[port] & timer)
     }
 
     /// The latch bits that switch a pull-up on where the pin is an input.
@@ -367,8 +369,7 @@ impl Gpio {
         if self.port_spec(port).is_none() || self.ddr[port] & (1 << bit) == 0 {
             return None;
         }
-        let index = port * 8 + usize::from(bit);
-        Some(self.overridden[index].unwrap_or(self.port[port] & (1 << bit) != 0))
+        Some(self.output_levels(port) & (1 << bit) != 0)
     }
 
     /// Connect (or disconnect) a timer compare output. The level only reaches
@@ -377,11 +378,22 @@ impl Gpio {
         if self.port_spec(port).is_none() {
             return;
         }
-        let index = port * 8 + usize::from(bit);
-        if self.overridden[index] == level {
+        let pin = 1 << bit;
+        let mask = if level.is_some() {
+            self.override_mask[port] | pin
+        } else {
+            self.override_mask[port] & !pin
+        };
+        let levels = if level == Some(true) {
+            self.override_level[port] | pin
+        } else {
+            self.override_level[port] & !pin
+        };
+        if mask == self.override_mask[port] && levels == self.override_level[port] {
             return;
         }
-        self.overridden[index] = level;
+        self.override_mask[port] = mask;
+        self.override_level[port] = levels;
         self.report(port);
     }
 
@@ -477,17 +489,22 @@ impl Gpio {
 
     fn report(&mut self, port: usize) {
         let device = self.device;
-        for bit in 0..8u8 {
-            let index = port * 8 + usize::from(bit);
-            let level = self.driven_level(port, bit);
-            if self.reported[index] == level {
-                continue;
-            }
-            self.reported[index] = level;
-            self.changed = true;
-            if let Some(high) = level
+        let mask = self.ddr[port];
+        let levels = self.output_levels(port) & mask;
+        let mut edges = (mask ^ self.reported_mask[port]) | (levels ^ self.reported_level[port]);
+        if edges == 0 {
+            return;
+        }
+        self.reported_mask[port] = mask;
+        self.reported_level[port] = levels;
+        self.changed = true;
+        while edges != 0 {
+            let bit = edges.trailing_zeros() as u8;
+            edges &= edges - 1;
+            if mask & (1 << bit) != 0
                 && let Some(pin) = device.pin_of_port(port, bit)
             {
+                let high = levels & (1 << bit) != 0;
                 self.events.push((pin, high));
                 if let Some(callback) = self.callback.as_mut() {
                     callback(pin, high);
@@ -740,6 +757,10 @@ impl Peripherals {
 
     /// Whether `gate`'s `PRR` bit is set and the peripheral's clock stopped.
     pub fn gated(&self, gate: PowerGate) -> bool {
+        // Asked a dozen times per instruction, and almost always nothing is off.
+        if self.power_reduction | self.power_reduction1 == 0 {
+            return false;
+        }
         for spec in self.device.gates {
             if spec.gate != gate {
                 continue;
@@ -1330,9 +1351,10 @@ impl Peripherals {
     pub fn advance(&mut self, cycles: u8) {
         let core = u64::from(cycles);
         let oscillator = core * u64::from(self.clock_divisor());
+        let mut ticked = false;
         for counter in 0..6 {
             if !self.gated(PowerGate::Timer(counter as u8)) {
-                self.timer_mut(counter).advance(core);
+                ticked |= self.timer_mut(counter).advance(core);
             }
         }
         for number in 0..4 {
@@ -1356,7 +1378,11 @@ impl Peripherals {
         if self.watchdog.advance(oscillator, self.device.cpu_hz) {
             self.watchdog_reset_requested = true;
         }
-        self.sync_oc();
+        // Register writes sync on their own. A zero-length advance asks for a
+        // sync after timer fields were set directly.
+        if ticked || cycles == 0 {
+            self.sync_oc();
+        }
         self.sample_pins();
         self.update_comparator();
     }
@@ -1419,7 +1445,7 @@ impl Peripherals {
     /// advance and every register write so `analogWrite` takes effect on the
     /// very next edge.
     pub(crate) fn sync_oc(&mut self) {
-        let mut levels = [(0usize, 0u8, None); 64];
+        let mut levels = [(0u8, 0u8, None); 32];
         let mut count = 0;
         let timers = self.device.timers;
         for spec in timers {
@@ -1441,7 +1467,7 @@ impl Peripherals {
             }
         }
         for (port, bit, level) in &levels[..count] {
-            self.gpio.set_override(*port, *bit, *level);
+            self.gpio.set_override(usize::from(*port), *bit, *level);
         }
     }
 
@@ -1450,13 +1476,13 @@ impl Peripherals {
     /// erase the level a connected timer drives, so a `Some` level replaces an
     /// entry and a `None` only creates one.
     fn add_level(
-        levels: &mut [(usize, u8, Option<bool>)],
+        levels: &mut [(u8, u8, Option<bool>)],
         count: &mut usize,
         pin: crate::device::ComparePin,
         level: Option<bool>,
     ) {
         for entry in &mut levels[..*count] {
-            if entry.0 == pin.port && entry.1 == pin.bit {
+            if usize::from(entry.0) == pin.port && entry.1 == pin.bit {
                 if level.is_some() {
                     entry.2 = level;
                 }
@@ -1464,7 +1490,7 @@ impl Peripherals {
             }
         }
         if let Some(slot) = levels.get_mut(*count) {
-            *slot = (pin.port, pin.bit, level);
+            *slot = (pin.port as u8, pin.bit, level);
             *count += 1;
         }
     }
@@ -1622,6 +1648,9 @@ impl Peripherals {
         }
         for spec in self.device.timers {
             let timer = self.timer(usize::from(spec.index));
+            if timer.tifr & timer.timsk == 0 {
+                continue;
+            }
             for (vector, mask) in timer.interrupt_sources() {
                 if timer.tifr & mask != 0 && timer.timsk & mask != 0 {
                     take(vector);
